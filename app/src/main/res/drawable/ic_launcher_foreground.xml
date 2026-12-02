@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Video frame outline -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M24,30h60c3.3,0 6,2.7 6,6v36c0,3.3 -2.7,6 -6,6H24c-3.3,0 -6,-2.7 -6,-6V36c0,-3.3 2.7,-6 6,-6zM24,36v36h60V36H24z" />
+    <!-- Play glyph -->
+    <path
+        android:fillColor="#FFF8FAFC"
+        android:pathData="M48,43l16,9l-16,9z" />
+    <!-- Bilingual subtitle bars -->
+    <path
+        android:fillColor="#FFFACC15"
+        android:pathData="M30,63h48v4H30z" />
+    <path
+        android:fillColor="#FFCBD5E1"
+        android:pathData="M36,70h36v3H36z" />
+</vector>

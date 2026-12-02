@@ -1,0 +1,25 @@
+# Gradle & Build
+.gradle/
+build/
+app/build/
+*/build/
+.cxx/
+app/.cxx/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+
+# Third-party native sources & prebuilt AAR fetched by CI / fetch-deps script
+third_party/llama.cpp/
+app/libs/*.aar
+
+# Keystores & secrets
+*.jks
+*.keystore
+keystore.properties
+
+# OS
+.DS_Store
+Thumbs.db
