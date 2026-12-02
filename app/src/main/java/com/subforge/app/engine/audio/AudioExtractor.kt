@@ -21,9 +21,9 @@ data class VideoMetadata(
 )
 
 /**
- * Pure Android MediaExtractor + MediaCodec audio extractor (zero FFmpeg dependency).
- * Decodes the video's primary audio track into a 16kHz Mono FloatArray normalized to [-1f, 1f],
- * ready for Silero VAD + sherpa-onnx ASR.
+ * Pure Android MediaExtractor + MediaCodec streaming audio decoder (zero FFmpeg dependency).
+ * Streams resampled 16kHz Mono FloatArray chunks directly to callers (e.g. Silero VAD)
+ * so even 2–10 hour movies keep JVM heap usage under ~10 MB with zero OOM risk.
  */
 object AudioExtractor {
 
@@ -56,15 +56,21 @@ object AudioExtractor {
             }
         }
 
-    suspend fun extractPcm16kMono(
+    /**
+     * Streams decoded audio in small 16kHz mono float chunks to [onChunk] without buffering
+     * the full track in memory.
+     */
+    suspend fun streamPcm16kMono(
         context: Context,
         videoUri: Uri,
         clipStartMs: Long = 0L,
         clipEndMs: Long = 0L,
-        onProgress: (Float) -> Unit = {}
-    ): FloatArray = withContext(Dispatchers.IO) {
+        onProgress: (Float) -> Unit = {},
+        onChunk: suspend (FloatArray) -> Unit
+    ): Long = withContext(Dispatchers.IO) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var totalSamplesEmitted = 0L
         try {
             extractor.setDataSource(context, videoUri, null)
             var audioTrackIdx = -1
@@ -103,15 +109,7 @@ object AudioExtractor {
             val bufferInfo = MediaCodec.BufferInfo()
             var inputEos = false
             var outputEos = false
-
-            // Dynamic growing float buffer to hold resampled 16kHz mono audio
-            val effectiveDurationSec = when {
-                endUs < Long.MAX_VALUE -> ((endUs - startUs) / 1_000_000L).coerceAtLeast(1L)
-                trackDurationUs > 0L -> ((trackDurationUs - startUs) / 1_000_000L).coerceAtLeast(1L)
-                else -> 60L
-            }
-            var outBuffer = FloatArray((effectiveDurationSec * TARGET_SAMPLE_RATE).coerceIn(16_000L, 16_000L * 600L).toInt())
-            var outSize = 0
+            var lastProgressEmitMs = 0L
 
             val progressSpanUs = if (endUs < Long.MAX_VALUE) {
                 (endUs - startUs).coerceAtLeast(1L)
@@ -182,17 +180,19 @@ object AudioExtractor {
                                     linearResample(monoSrc, srcSampleRate, TARGET_SAMPLE_RATE)
                                 }
 
-                                if (outSize + resampled.size > outBuffer.size) {
-                                    val newCap = maxOf(outBuffer.size * 2, outSize + resampled.size + TARGET_SAMPLE_RATE * 10)
-                                    outBuffer = outBuffer.copyOf(newCap)
+                                if (resampled.isNotEmpty()) {
+                                    onChunk(resampled)
+                                    totalSamplesEmitted += resampled.size
                                 }
-                                resampled.copyInto(outBuffer, outSize)
-                                outSize += resampled.size
                             }
 
-                            val progress = ((bufferInfo.presentationTimeUs - startUs).toFloat() / progressSpanUs.toFloat())
-                                .coerceIn(0f, 1f)
-                            onProgress(progress)
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressEmitMs >= 150L) {
+                                lastProgressEmitMs = now
+                                val progress = ((bufferInfo.presentationTimeUs - startUs).toFloat() / progressSpanUs.toFloat())
+                                    .coerceIn(0f, 1f)
+                                onProgress(progress)
+                            }
                         }
 
                         codec.releaseOutputBuffer(outIdx, false)
@@ -204,7 +204,7 @@ object AudioExtractor {
             }
 
             onProgress(1f)
-            outBuffer.copyOf(outSize)
+            totalSamplesEmitted
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }

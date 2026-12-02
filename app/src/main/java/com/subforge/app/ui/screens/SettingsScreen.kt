@@ -111,12 +111,12 @@ fun SettingsScreen(app: SubForgeApplication) {
                         Text("上下文与性能调优", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(10.dp))
 
-                        Text("每批翻译句数：${settings.batchSize} 句（越大越快，5 句最稳）", style = MaterialTheme.typography.bodySmall)
+                        Text("每批翻译句数：${settings.batchSize} 句（2小时长视频 1.8B 推荐 8 句，7B 推荐 6 句）", style = MaterialTheme.typography.bodySmall)
                         Slider(
                             value = settings.batchSize.toFloat(),
                             onValueChange = { v -> vm.updateSettings { it.copy(batchSize = v.roundToInt()) } },
-                            valueRange = 1f..8f,
-                            steps = 6
+                            valueRange = 1f..12f,
+                            steps = 10
                         )
 
                         Text("滑动上下文参考：前 ${settings.contextWindow} 句（保证称谓/人称一致）", style = MaterialTheme.typography.bodySmall)

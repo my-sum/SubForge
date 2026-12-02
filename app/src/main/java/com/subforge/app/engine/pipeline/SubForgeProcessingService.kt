@@ -9,14 +9,17 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Lightweight ForegroundService keeping long offline ASR / LLM translation / MP4 export jobs alive
- * on Android 15/16 (MagicOS 10 background restrictions).
+ * ForegroundService keeping long (2+ hour) offline ASR / LLM translation / MP4 export jobs alive
+ * on Android 15/16 (MagicOS 10) with a PARTIAL_WAKE_LOCK so screen-off does not throttle CPU.
  */
 class SubForgeProcessingService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -27,10 +30,13 @@ class SubForgeProcessingService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
+
+        acquireWakeLock()
 
         val status = intent?.getStringExtra(EXTRA_STATUS) ?: "正在后台处理字幕任务…"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0)?.coerceIn(0, 100) ?: 0
@@ -50,6 +56,42 @@ class SubForgeProcessingService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15/16 mandatory callback if foreground service reaches platform time quota
+        releaseWakeLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        releaseWakeLock()
+        super.onDestroy()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "SubForge:OfflinePipelineWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                // 5.5 hours ceiling (safely within Android 15/16 6-hour mediaProcessing quota)
+                acquire(5L * 60L * 60L * 1000L + 30L * 60L * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { wl ->
+                if (wl.isHeld) wl.release()
+            }
+            wakeLock = null
+        }
+    }
+
     private fun ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -58,7 +100,7 @@ class SubForgeProcessingService : Service() {
                 "离线字幕处理进度",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "保持离线语音识别、本地模型翻译与视频压制在后台稳定运行"
+                description = "保持离线语音识别、本地模型翻译与视频压制在锁屏及后台稳定运行"
             }
             nm.createNotificationChannel(channel)
         }
@@ -67,8 +109,9 @@ class SubForgeProcessingService : Service() {
     private fun buildNotification(status: String, progress: Int): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle("SubForge 字幕工坊")
+            .setContentTitle("SubForge 字幕工坊（离线运行中）")
             .setContentText(status)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(status))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(100, progress, progress == 0)

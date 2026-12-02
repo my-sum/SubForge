@@ -1,5 +1,7 @@
 package com.subforge.app.engine.asr
 
+import android.content.Context
+import android.net.Uri
 import com.subforge.app.data.model.LocalModelSpec
 
 data class TranscribedSegment(
@@ -9,8 +11,11 @@ data class TranscribedSegment(
 )
 
 interface AsrEngine {
-    suspend fun transcribe(
-        pcm16kMono: FloatArray,
+    suspend fun transcribeVideoStreaming(
+        context: Context,
+        videoUri: Uri,
+        clipStartMs: Long,
+        clipEndMs: Long,
         asrModel: LocalModelSpec,
         asrModelDirPath: String,
         vadModelPath: String,
@@ -19,7 +24,7 @@ interface AsrEngine {
         vadThreshold: Float,
         vadMinSilenceSec: Float,
         vadMaxSpeechSec: Float,
-        clipOffsetMs: Long = 0L,
+        onSegmentRecognized: suspend (TranscribedSegment) -> Unit = {},
         onProgress: (Float, String) -> Unit
     ): List<TranscribedSegment>
 }

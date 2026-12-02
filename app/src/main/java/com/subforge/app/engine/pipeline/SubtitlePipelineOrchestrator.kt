@@ -9,7 +9,6 @@ import com.subforge.app.data.model.SubtitleStyle
 import com.subforge.app.data.repository.ModelManager
 import com.subforge.app.data.repository.SettingsRepository
 import com.subforge.app.engine.asr.AsrEngine
-import com.subforge.app.engine.audio.AudioExtractor
 import com.subforge.app.engine.media.ExportOutcome
 import com.subforge.app.engine.media.VideoExporter
 import com.subforge.app.engine.translate.SubtitleTranslator
@@ -17,11 +16,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Memory-isolated sequential orchestrator:
- * 1) Audio extraction (native MediaCodec -> 16kHz PCM)
- * 2) ASR transcription (sherpa-onnx Silero VAD + SenseVoice/Whisper) -> Persisted to Room -> Native freed
- * 3) Offline LLM translation (llama.cpp GGUF) -> Persisted per-cue to Room -> Native freed
- * 4) Hardware MP4 hard-subtitle burn (Media3 Transformer)
+ * Memory-isolated sequential orchestrator optimized for 2+ hour videos:
+ * 1) Streaming Audio -> Silero VAD (disk Int16 temp) -> ASR (incremental DB persistence) -> Native freed
+ * 2) Offline LLM translation (llama.cpp GGUF, live ETA, per-cue Room persistence for resume) -> Native freed
+ * 3) Hardware MP4 hard-subtitle burn (Media3 Transformer)
  */
 class SubtitlePipelineOrchestrator(
     private val context: Context,
@@ -52,23 +50,19 @@ class SubtitlePipelineOrchestrator(
         }
         val asrDir = modelManager.getModelDirectory(asrSpec.id).absolutePath
 
-        SubForgeProcessingService.startOrUpdate(context, "正在提取视频音轨…", 5)
+        SubForgeProcessingService.startOrUpdate(context, "正在流式提取音轨与人声切分…", 2)
         try {
-            onProgress(0.02f, "正在原生解码 16kHz 音频轨道…")
-            val pcm = AudioExtractor.extractPcm16kMono(
+            withContext(Dispatchers.IO) {
+                dao.deleteAllCuesForProject(projectId)
+            }
+
+            var runningCueIndex = 0
+            var lastNotificationMs = 0L
+            asrEngine.transcribeVideoStreaming(
                 context = context,
                 videoUri = Uri.parse(project.videoUri),
                 clipStartMs = project.clipStartMs,
                 clipEndMs = project.clipEndMs,
-                onProgress = { p ->
-                    val overall = p * 0.22f
-                    onProgress(overall, "正在提取音轨 (${(p * 100).toInt()}%)…")
-                    SubForgeProcessingService.startOrUpdate(context, "正在提取音轨…", (overall * 100).toInt())
-                }
-            )
-
-            val segments = asrEngine.transcribe(
-                pcm16kMono = pcm,
                 asrModel = asrSpec,
                 asrModelDirPath = asrDir,
                 vadModelPath = vadPath,
@@ -77,31 +71,38 @@ class SubtitlePipelineOrchestrator(
                 vadThreshold = settings.vadThreshold,
                 vadMinSilenceSec = settings.vadMinSilenceSec,
                 vadMaxSpeechSec = settings.vadMaxSpeechSec,
-                clipOffsetMs = project.clipStartMs,
+                onSegmentRecognized = { seg ->
+                    runningCueIndex += 1
+                    withContext(Dispatchers.IO) {
+                        dao.insertCue(
+                            CueEntity(
+                                projectId = projectId,
+                                cueIndex = runningCueIndex,
+                                startMs = seg.startMs,
+                                endMs = seg.endMs,
+                                originalText = seg.text,
+                                translatedText = ""
+                            )
+                        )
+                    }
+                },
                 onProgress = { p, msg ->
-                    val overall = 0.22f + p * 0.76f
-                    onProgress(overall, msg)
-                    SubForgeProcessingService.startOrUpdate(context, msg, (overall * 100).toInt())
+                    onProgress(p, msg)
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotificationMs >= 1000L || p >= 0.99f) {
+                        lastNotificationMs = now
+                        SubForgeProcessingService.startOrUpdate(context, msg, (p * 100).toInt())
+                    }
                 }
             )
 
-            val entities = segments.mapIndexed { idx, seg ->
-                CueEntity(
-                    projectId = projectId,
-                    cueIndex = idx + 1,
-                    startMs = seg.startMs,
-                    endMs = seg.endMs,
-                    originalText = seg.text,
-                    translatedText = ""
-                )
-            }
             withContext(Dispatchers.IO) {
-                dao.replaceProjectCues(projectId, entities)
                 dao.updateProject(project.copy(updatedAtMs = System.currentTimeMillis()))
             }
 
-            onProgress(1f, "语音识别完成，共生成 ${entities.size} 条字幕")
-            return dao.getCues(projectId).map { it.toDomain() }
+            val saved = dao.getCues(projectId).map { it.toDomain() }
+            onProgress(1f, "语音识别完成，共生成 ${saved.size} 条字幕")
+            return saved
         } finally {
             SubForgeProcessingService.stop(context)
         }
@@ -125,8 +126,9 @@ class SubtitlePipelineOrchestrator(
         val ggufPath = modelManager.getInstalledModelFilePath(llmSpec)
             ?: error("本地翻译模型「${llmSpec.name}」尚未就绪，请前往「模型中心」下载。")
 
-        SubForgeProcessingService.startOrUpdate(context, "正在加载本地翻译模型…", 5)
+        SubForgeProcessingService.startOrUpdate(context, "正在加载本地翻译模型…", 2)
         try {
+            var lastNotificationMs = 0L
             val translated = translator.translateCues(
                 cues = cues,
                 modelSpec = llmSpec,
@@ -138,7 +140,11 @@ class SubtitlePipelineOrchestrator(
                 },
                 onProgress = { p, msg ->
                     onProgress(p, msg)
-                    SubForgeProcessingService.startOrUpdate(context, msg, (p * 100).toInt())
+                    val now = System.currentTimeMillis()
+                    if (now - lastNotificationMs >= 1000L || p >= 0.99f) {
+                        lastNotificationMs = now
+                        SubForgeProcessingService.startOrUpdate(context, msg, (p * 100).toInt())
+                    }
                 }
             )
             dao.updateProject(project.copy(updatedAtMs = System.currentTimeMillis()))
@@ -168,7 +174,6 @@ class SubtitlePipelineOrchestrator(
         val ggufPath = modelManager.getInstalledModelFilePath(llmSpec)
             ?: error("本地翻译模型未下载")
 
-        // Keep up to 3 preceding cues for context, only force-retranslate the target cue
         val sliceStart = maxOf(0, targetIdx - settings.contextWindow)
         val slice = allCues.subList(sliceStart, targetIdx + 1).mapIndexed { i, cue ->
             if (sliceStart + i == targetIdx) cue.copy(translatedText = "") else cue
